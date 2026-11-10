@@ -31,9 +31,12 @@ exclude-result-prefixes="w wx">
 			</xsl:call-template>
 		</xsl:when>
 		<xsl:otherwise>
-			<xsl:attribute name="morerows">
-				<xsl:value-of select="$rows-spanned"/>
-			</xsl:attribute>
+            <!-- 3. UPDATED: Output standard rowspan attribute instead of CALS morerows -->
+            <xsl:if test="$rows-spanned &gt; 0">
+                <xsl:attribute name="rowspan">
+                    <xsl:value-of select="$rows-spanned + 1"/>
+                </xsl:attribute>
+            </xsl:if>
 		</xsl:otherwise>
 	</xsl:choose>
 </xsl:template>
@@ -106,153 +109,75 @@ exclude-result-prefixes="w wx">
 </xsl:template>
 
 <xsl:template name="myCells">
-<xsl:param name="n"/>
-<xsl:param name="noCol" select="count(w:tc)+1"/>
-<xsl:param name="Col" select="1"/>
-	<xsl:if test="$noCol &gt; $Col">
-	<xsl:for-each select="w:tc[$Col]">
-		<xsl:choose>
-			<xsl:when test="w:tcPr/w:vMerge/@w:val='restart'">
-				<xsl:element name="entry">
-				<xsl:choose>
-						<xsl:when test="w:tcPr/w:gridSpan/@w:val">
-							<xsl:attribute name="colname">col<xsl:value-of select="$n"/></xsl:attribute>
-							<xsl:attribute name="namest">col<xsl:value-of select="$n"/></xsl:attribute>
-							<xsl:attribute name="nameend">col<xsl:value-of select="$n + (w:tcPr/w:gridSpan/@w:val - 1)"/></xsl:attribute>
-						</xsl:when>
-						<xsl:otherwise>
-							<xsl:attribute name="colname">col<xsl:value-of select="$n"/></xsl:attribute>
-						</xsl:otherwise>
-					</xsl:choose>
-					<xsl:attribute name="morerows"><xsl:value-of select="@rowspan"/></xsl:attribute>
-				<xsl:choose>
-					<xsl:when test="w:tcPr/w:vAlign/@w:val='center'">
-						<xsl:attribute name="valign">middle</xsl:attribute>
-					</xsl:when>
-					<xsl:when test="w:tcPr/w:vAlign/@w:val='bottom'">
-						<xsl:attribute name="valign">bottom</xsl:attribute>
-					</xsl:when>
-					<xsl:otherwise>
-						<xsl:attribute name="valign">top</xsl:attribute>
-					</xsl:otherwise>
-				</xsl:choose>
-				<xsl:choose>
-					<xsl:when test="w:tcPr/w:shd/@w:fill='C0C0C0'">
-						<xsl:attribute name="align">char</xsl:attribute>
-						<xsl:attribute name="char">dot</xsl:attribute>
-					</xsl:when>
-					<xsl:when test="w:p/w:pPr/w:jc">
-						<xsl:attribute name="align"><xsl:value-of select="w:p/w:pPr/w:jc/@w:val"/></xsl:attribute>
-					</xsl:when>
-					<xsl:otherwise>
-						<xsl:attribute name="align">left</xsl:attribute>					
-					</xsl:otherwise>
-				</xsl:choose>
-				<xsl:apply-templates/>
-			</xsl:element><br/>
-			</xsl:when>
-			<xsl:when test="w:tcPr/w:vMerge">
-				<!--<morerows value="col{$n}"/><br/>
-				<xsl:apply-templates/>-->
-			</xsl:when>
-			<xsl:when test="w:tcPr/w:gridSpan/@w:val">
-				<entry namest="col{$n}" nameend="col{$n + w:tcPr/w:gridSpan/@w:val - 1}">
-				<xsl:choose>
-					<xsl:when test="w:tcPr/w:vAlign/@w:val='center'">
-						<xsl:attribute name="valign">middle</xsl:attribute>
-					</xsl:when>
-					<xsl:when test="w:tcPr/w:vAlign/@w:val='bottom'">
-						<xsl:attribute name="valign">bottom</xsl:attribute>
-					</xsl:when>
-					<xsl:otherwise>
-						<xsl:attribute name="valign">top</xsl:attribute>			
-					</xsl:otherwise>
-				</xsl:choose>
-				<xsl:choose>
-					<xsl:when test="w:tcPr/w:shd/@w:fill='C0C0C0'">
-						<xsl:attribute name="align">char</xsl:attribute>
-						<xsl:attribute name="char">dot</xsl:attribute>
-					</xsl:when>
-					<xsl:when test="w:p/w:pPr/w:jc">
-						<xsl:attribute name="align"><xsl:value-of select="w:p/w:pPr/w:jc/@w:val"/></xsl:attribute>
-					</xsl:when>
-					<xsl:otherwise>
-						<xsl:attribute name="align">left</xsl:attribute>			
-					</xsl:otherwise>
-				</xsl:choose>
-					<xsl:apply-templates/>
-				</entry><br/>
-			</xsl:when>
-			<xsl:otherwise>
-				<xsl:element name="entry">
-				<xsl:attribute name="colname">col<xsl:value-of select="$n"/></xsl:attribute>
-				<xsl:choose>
-					<xsl:when test="w:tcPr/w:tcBorders/w:bottom/@w:val='nil' and w:tcPr/w:tcBorders/w:right/@w:val='nil'">
-						<xsl:attribute name="rowsep">0</xsl:attribute>
-						<xsl:attribute name="colsep">0</xsl:attribute>
-					</xsl:when>
-					<xsl:when test="w:tcPr/w:tcBorders/w:bottom/@w:val='nil' and w:tcPr/w:tcBorders/w:right/@w:val">
-						<xsl:attribute name="rowsep">0</xsl:attribute>
-						<xsl:attribute name="colsep">1</xsl:attribute>
-					</xsl:when>
-					<xsl:when test="w:tcPr/w:tcBorders/w:bottom/@w:val and w:tcPr/w:tcBorders/w:right/@w:val='nil'">
-						<xsl:attribute name="rowsep">1</xsl:attribute>
-						<xsl:attribute name="colsep">0</xsl:attribute>
-					</xsl:when>
-					<xsl:when test="w:tcPr/w:tcBorders/w:bottom/@w:val and w:tcPr/w:tcBorders/w:right/@w:val">
-						<xsl:attribute name="rowsep">1</xsl:attribute>
-						<xsl:attribute name="colsep">1</xsl:attribute>
-					</xsl:when>
-					<xsl:when test="w:tcPr/w:tcBorders/w:bottom/@w:val='nil'">
-						<xsl:attribute name="rowsep">0</xsl:attribute>
-					</xsl:when>
-					<xsl:when test="w:tcPr/w:tcBorders/w:right/@w:val='nil'">
-						<xsl:attribute name="colsep">0</xsl:attribute>
-					</xsl:when>
-				</xsl:choose>
-				<xsl:choose>
-					<xsl:when test="w:tcPr/w:vAlign/@w:val='center'">
-						<xsl:attribute name="valign">middle</xsl:attribute>
-					</xsl:when>
-					<xsl:when test="w:tcPr/w:vAlign/@w:val='bottom'">
-						<xsl:attribute name="valign">bottom</xsl:attribute>
-					</xsl:when>
-					<xsl:otherwise>
-						<xsl:attribute name="valign">top</xsl:attribute>			
-					</xsl:otherwise>
-				</xsl:choose>
-				<xsl:choose>
-					<xsl:when test="w:tcPr/w:shd/@w:fill='C0C0C0'">
-						<xsl:attribute name="align">char</xsl:attribute>
-						<xsl:attribute name="char">dot</xsl:attribute>
-					</xsl:when>
-					<xsl:when test="w:p/w:pPr/w:jc">
-						<xsl:attribute name="align"><xsl:value-of select="w:p/w:pPr/w:jc/@w:val"/></xsl:attribute>
-					</xsl:when>
-					<xsl:otherwise>
-						<xsl:attribute name="align">left</xsl:attribute>			
-					</xsl:otherwise>
-				</xsl:choose>
-				<xsl:apply-templates/>
-			</xsl:element><br/>
-			</xsl:otherwise>
-		</xsl:choose>
-	</xsl:for-each>
-	<xsl:choose>
-		<xsl:when test="w:tc[$Col]/w:tcPr/w:gridSpan/@w:val">
-			<xsl:call-template name="myCells">
-				<xsl:with-param name="n" select="($n + w:tc[$Col]/w:tcPr/w:gridSpan/@w:val - 1) + 1" />
-				<xsl:with-param name="Col" select="$Col + 1" />
-			</xsl:call-template>
-		</xsl:when>
-		<xsl:otherwise>
-			<xsl:call-template name="myCells">
-				<xsl:with-param name="n" select="$n + 1" />
-				<xsl:with-param name="Col" select="$Col + 1" />
-			</xsl:call-template>
-		</xsl:otherwise>
-	</xsl:choose>
-	</xsl:if>
+    <xsl:param name="n"/>
+    <xsl:param name="noCol" select="count(w:tc)+1"/>
+    <xsl:param name="Col" select="1"/>
+
+    <xsl:if test="$noCol &gt; $Col">
+        <xsl:for-each select="w:tc[$Col]">
+            <!-- 1. ADDED: Only output if it is NOT a continuation of a vertical merge -->
+            <xsl:if test="not(w:tcPr/w:vMerge) or w:tcPr/w:vMerge/@w:val='restart'">
+                <!-- Determine element name: 'th' for headers, 'td' for body -->
+                <xsl:variable name="elementName">
+                    <xsl:choose>
+                        <xsl:when test="ancestor::w:tr/w:trPr/w:tblHeader">th</xsl:when>
+                        <xsl:otherwise>td</xsl:otherwise>
+                    </xsl:choose>
+                </xsl:variable>
+
+                <xsl:element name="{$elementName}">
+                    <!-- Add colspan if gridSpan exists -->
+                    <xsl:if test="w:tcPr/w:gridSpan/@w:val">
+                        <xsl:attribute name="colspan">
+                            <xsl:value-of select="w:tcPr/w:gridSpan/@w:val"/>
+                        </xsl:attribute>
+                    </xsl:if>
+
+                    <!-- 2. ADDED: Apply the vMerge template to generate rowspan -->
+                    <xsl:apply-templates select="w:tcPr/w:vMerge"/>
+
+                    <!-- Set Vertical Alignment -->
+                    <xsl:attribute name="valign">
+                        <xsl:choose>
+                            <xsl:when test="w:tcPr/w:vAlign/@w:val='center'">middle</xsl:when>
+                            <xsl:when test="w:tcPr/w:vAlign/@w:val='bottom'">bottom</xsl:when>
+                            <xsl:otherwise>top</xsl:otherwise>
+                        </xsl:choose>
+                    </xsl:attribute>
+
+                    <!-- Set Horizontal Alignment -->
+                    <xsl:attribute name="align">
+                        <xsl:choose>
+                            <xsl:when test="w:tcPr/w:shd/@w:fill='C0C0C0'">char</xsl:when>
+                            <xsl:when test="w:p/w:pPr/w:jc">
+                                <xsl:value-of select="w:p/w:pPr/w:jc/@w:val"/>
+                            </xsl:when>
+                            <xsl:otherwise>left</xsl:otherwise>
+                        </xsl:choose>
+                    </xsl:attribute>
+
+                    <!-- Process cell contents -->
+                    <xsl:apply-templates select="w:p"/>
+                </xsl:element>
+            </xsl:if>
+        </xsl:for-each>
+
+        <!-- Recursive call for next column (Keep this exactly as you had it) -->
+        <xsl:choose>
+            <xsl:when test="w:tc[$Col]/w:tcPr/w:gridSpan/@w:val">
+                <xsl:call-template name="myCells">
+                    <xsl:with-param name="n" select="($n + w:tc[$Col]/w:tcPr/w:gridSpan/@w:val - 1) + 1" />
+                    <xsl:with-param name="Col" select="$Col + 1" />
+                </xsl:call-template>
+            </xsl:when>
+            <xsl:otherwise>
+                <xsl:call-template name="myCells">
+                    <xsl:with-param name="n" select="$n + 1" />
+                    <xsl:with-param name="Col" select="$Col + 1" />
+                </xsl:call-template>
+            </xsl:otherwise>
+        </xsl:choose>
+    </xsl:if>
 </xsl:template>
 
 </xsl:stylesheet>

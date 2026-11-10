@@ -85,9 +85,9 @@ foreach my $file (@docx)
 		my $File_Path=dirname(abs_path($0));
 
                 system($PYTHON_BIN, "$File_Path/reconcile_styles.py", '-i', $Doc_File, '-o', $recondocx, '-m', 'mismatch_only');
-
+                
                 system($PYTHON_BIN, "$File_Path/process_comments.py", '-i', $recondocx, '-o', $commentdocx);
-
+                
 		# $File_Path=~s#\/#\\#gsi;
 
 		my $Final_File="$docPath/html/$FileName.xml";
@@ -360,7 +360,8 @@ FMMETA
                     . $sources_block
                     . "</disp-quote>"
                 }gesx;
-                
+         #print $Tmp . "\n";       
+		$Tmp = ConvertLists($Tmp);
 		$Tmp=~s# class="Box-01-BulletList1# class="BulletList1#igs;
 		#$Tmp=~s# class="Box-01-TB-BulletList1# class="BulletList1#igs;
 		#$Tmp=~s# class="Box-01-TB-BulletList2# class="BulletList2#igs;
@@ -379,6 +380,7 @@ FMMETA
 		$Tmp=~s#<p><Hyperlink/></p>##igs;
 		$Tmp=~s#<a href="http://;">;</a>#;#igs;
 
+                #print $Tmp . "\n";
                 $Tmp =~ s{((?:<p\s+class="BulletList1[_]?(?:first|last)?">(.*?)</p>\s*(?:<p\s+class="ListItemPara-FL1">(.*?)</p>\s*)?)+)}{
                     my $block = $1;
                     my $list_items = "";
@@ -396,6 +398,25 @@ FMMETA
 
                     "<list list-type=\"bullet\">\n" . $list_items . "</list>"
                 }gesx;
+
+                $Tmp =~ s{((?:<p\s+class="NumberList1[_]?(?:first|last)?">(.*?)</p>\s*(?:<p\s+class="ListItemPara-FL1">(.*?)</p>\s*)?)+)}{
+                    my $block = $1;
+                    my $list_items = "";
+
+                    while ($block =~ m{<p\s+class="NumberList1[_]?(?:first|last)?">(.*?)</p>\s*(?:<p\s+class="ListItemPara-FL1">(.*?)</p>)?}gs) {
+                        my $title = $1;
+                        my $desc  = $2;
+
+                        $list_items .= "<list-item><p>$title</p>\n";
+                        if (defined $desc) {
+                            $list_items .= "<p>$desc</p>\n";
+                        }
+                        $list_items .= "</list-item>\n";
+                    }
+
+                    "<list list-type=\"bullet\">\n" . $list_items . "</list>"
+                }gesx;
+                    
                 
                 $Tmp =~ s{((?:<p\s+class="BulletList1[_]?(?:first|last)?">(.*?)</p>\s*(?:<p\s+class="ListItem-Para-FL1">(.*?)</p>\s*)?)+)}{
                     my $block = $1;
@@ -536,7 +557,7 @@ FMMETA
 		$Tmp=~s#<p class="(Para-FL|Key-Para-FL|ParaFirstLine-Ind)">#<p>#isg;
 		$Tmp=~s#<p class="EOC-#<p class="#isg;
 		#List conversion (stack based - see ConvertLists)
-		$Tmp = ConvertLists($Tmp);
+		#$Tmp = ConvertLists($Tmp);
                 $Tmp=~s{<\/list-item>(\s*)<\/list>(\s*)<list list-type="bullet2">((?:(?!<\/list>).)*?)<\/list>(\s*)<list list-type="([^"]+)">(\s*)<list-item>}{<list list-type="bullet">$3<\/list>$4<\/list-item>\n<list-item>}gs;
                 $Tmp=~s{<\/list-item>(\s*)<\/list>(\s*)<list list-type="bullet2">((?:(?!<\/list>).)*?)<\/list>}{<list list-type="bullet">$3<\/list>\n<\/list-item>\n</list>}gs;
                 $Tmp=~s{ list-type="bullet2"}{ list-type="bullet"}g;
@@ -1182,6 +1203,7 @@ LOOP:
                 $finalCont=~ s{<span class="italic"><italic>((?:(?!</italic>).)*?)</italic></span>}{<italic>$1</italic>}g;
                 $finalCont=~ s{<span class="bold"><bold>((?:(?!</bold>).)*?)</bold></span>}{<bold>$1</bold>}g;
                 $finalCont=~ s{<p>\&lt;Insert Course Connect logo\&gt;</p>}{<p><graphic xmlns:xlink="http://www.w3.org/1999/xlink" xlink:href="CourseConnect-logo.ai" mime-subtype="jpeg"/></p>}g;
+                $finalCont=~ s{<p class="PMI"><\/p>}{}gi;
                 
                 #$finalCont=~ s{(<nocitebib>|</nocitebib>)}{}g;
                 #<book-title-group>
@@ -1624,7 +1646,8 @@ sub caseStudy{
     my $text = shift;
     #$text=~s# class="FE-# class="#isg;
     #$text=~s# class="CaseStudy-# class="CaseStudy#isg;
-    $text=~s# class="CaseStudiesHeading# class="Head1#isg;
+    $text=~s# class="CaseStudyHead1# class="Head1#isg;
+    $text=~s# class="CaseStudyHead2# class="Head2#isg;
     $text=~s#<p class="(CaseStudyTitle)">#<p class="Head0">#isg;
     $text=~s#<p class="CaseStudy-#<p class="#isg;
     $text=~s#<p class="H(?:ead)?(2|3|4|5|6)">((?:(?!<p |<\/p>).)*?)<\/p>#"<sec$1 disp-level=\"level".($1-1)."\" id=\"ch${num}lev$1sec&seq1;\">\n<title>$2<\/title>\n<\/sec$1>"#gsie;
@@ -1655,6 +1678,10 @@ sub tableClean{
     $text=~s#<row([^<>]*)>#<tr>#gsi;
     $text=~s#<\/row>#<\/tr>#gsi;
     #$text=~s#<p class="([^"]+)">#<p>#gsi;
+    $text=~s{ class="TableCellGroupHead1"}{ class="TableColumnHead"}g;
+    $text=~s{ class="TableCellGroupHead2"}{ class="TableColumnHead"}g;
+    $text=~s{ class="TableColumnHead2"}{ class="TableColumnHead"}g;
+    $text=~s{ class="TableColumnHead3"}{ class="TableColumnHead"}g;
     $text=~s#<tbody>((?:(?!<tbody |<\/tbody>).)*?TableColumnHead(?:(?!<tbody |<\/tbody>).)*?)<\/tbody>#tablethead($&)#gsie;
     $text=~s#<thead>((?:(?!<thead |<\/thead>).)*?TableColumnHead(?:(?!<thead |<\/thead>).)*?)<\/thead>#tablethead($&)#gsie;
     $text=~s##<p>#isg;
@@ -1881,7 +1908,7 @@ print "Process Completed Successfully!\n";
 # ---- are not yet assigned when the main code runs, which silently disables the conversion)
 sub ListSettings
 {
-	my %ListTypeMap = (       # style name part => BITS list-type  (edit values here if your schema wants others)
+	my %ListTypeMap = (       # style name part => BITS list-type
 		'Bullet'    => 'bullet',
 		'Number'    => 'order',
 		'Uc-Alpha'  => 'alpha-upper',
@@ -1890,11 +1917,15 @@ sub ListSettings
 		'Uc-Roman'  => 'roman-upper',
 		'Lc-Roman'  => 'roman-lower',
 		'UnNumber'  => 'simple',
-		'UL-FL1'  => 'simple',
+		'UL-FL1'    => 'simple',
+		'UL-FL2'    => 'simple',
+        # Continuation paragraphs mapped as 'continue'
+        'ListItemPara'  => 'continue'
 	);
-	my $KeepListLabels = 1;   # 1 = keep typed labels (A. / 1. / a. / (1)) as <label>; 0 = drop them
+	my $KeepListLabels = 1;   
 	my $Prefix = '(?:LearnObj-|Box-01-|Box-01-TB-|TB-|FE-01-|Exhibit-|01-|CaseStudy-)?';
-	my $Kinds  = 'Bullet|Number|Uc-Alpha|Lc-Alpha|Alpha|Uc-Roman|Lc-Roman|UL-FL1|UnNumber';
+	# Added ListItemPara and ParaFirstLine to Kinds
+	my $Kinds  = 'Bullet|Number|Uc-Alpha|Lc-Alpha|Alpha|Uc-Roman|Lc-Roman|UL-FL1|UL-FL2|UnNumber|ListItemPara';
 	return (\%ListTypeMap, $KeepListLabels, $Prefix, $Kinds);
 }
 
@@ -1902,7 +1933,8 @@ sub ConvertLists
 {
 	my $text = shift;
 	my (undef, undef, $Prefix, $Kinds) = &ListSettings();
-	my $ListStyleRE = qr/$Prefix(?:$Kinds)t?List(?:first)?[1-9](?:-?(?:first|last))?0?/;
+	# Adjusted RE to catch the new kinds which might not have the "List" suffix or numbers
+	my $ListStyleRE = qr/$Prefix(?:$Kinds)(?:t?List(?:first)?[1-9](?:-?(?:first|last))?0?|-FL[1-9]|-Ind)?/;
 	$text =~ s{((?:<p class="$ListStyleRE">(?:(?!</p>|<p ).)*?</p>\s*)+)}{&BuildLists($1)}gse;
 	return $text;
 }
@@ -1914,22 +1946,28 @@ sub BuildLists
 	my (@items, @stack);
 	my $out = "";
 
-	while ($block =~ m{<p class="($Prefix($Kinds)t?List(first)?([1-9])(?:-?(first|last))?0?)">((?:(?!</p>|<p ).)*?)</p>}gs)
+	# Single comprehensive pass to capture all list items and continuation paragraphs in order
+	while ($block =~ m{<p class="($Prefix($Kinds)(?:t?List(first)?([1-9])(?:-?(first|last))?0?|-FL([1-9])|-Ind)?)">((?:(?!</p>|<p ).)*?)</p>}gs)
 	{
-		my ($kind, $first, $level, $suffix, $content) = ($2, $3, $4, $5, $6);
-		$first = ($first || (defined $suffix && $suffix eq 'first')) ? 1 : 0;
-		push @items, { type => $ListTypeMap->{$kind}, level => $level, first => $first, text => $content };
-	}
-	while ($block =~ m{<p class="($Prefix($Kinds)t?(first)?([1-9])(?:-?(first|last))?0?)">((?:(?!</p>|<p ).)*?)</p>}gs)
-	{
-		my ($kind, $first, $level, $suffix, $content) = ($2, $3, $4, $5, $6);
-		$first = ($first || (defined $suffix && $suffix eq 'first')) ? 1 : 0;
-		push @items, { type => $ListTypeMap->{$kind}, level => $level, first => $first, text => $content };
+		my ($full_class, $kind, $first_match, $level_match, $suffix, $fl_level, $content) = ($1, $2, $3, $4, $5, $6, $7);
+		
+		# Determine level from either standard list or FL suffix
+		my $level = $level_match || $fl_level || 1;
+		my $first = ($first_match || (defined $suffix && $suffix eq 'first')) ? 1 : 0;
+		my $type = $ListTypeMap->{$kind} || 'continue';
+
+		push @items, { type => $type, level => $level, first => $first, text => $content };
 	}
 
 	foreach my $it (@items)
 	{
 		my ($type, $level) = ($it->{type}, $it->{level});
+
+        # If it's a continuation paragraph, just append the <p> to the current item and move to next
+        if ($type eq 'continue') {
+            $out .= "<p>$it->{text}</p>\n";
+            next;
+        }
 
 		# step out of deeper lists
 		while (@stack && $stack[-1]{level} > $level) {
@@ -1952,9 +1990,9 @@ sub BuildLists
 		}
 
 		my ($label, $content) = &SplitListLabel($it->{text}, $type);
-		$out .= "<list-item>";
+		$out .= "<list-item>\n";
 		#$out .= "<label>$label</label>" if ($label ne '' && $KeepListLabels && $type ne 'bullet');
-		$out .= "<p>$content</p>";
+		$out .= "<p>$content</p>\n";
 	}
 	while (@stack) {
 		$out .= "</list-item>\n</list>\n";
@@ -1972,7 +2010,7 @@ sub SplitListLabel
 	my $Sep     = qr/(?:\s|<tab\/>|&\#xA0;|&\#160;)/;
 
 	if    ($c =~ s{^\s*<(strong|bold|italic)>\s*($LabelRE)(?:\s|<tab/>)*</\1>(?=$Sep|<(?:strong|bold|italic)>\s*<tab/>)}{}i) { $label = $2; }
-	elsif ($c =~ s{^\s*($LabelRE)(?=(?:\s|<tab/>)+)}{}i)                                                                        { $label = $1; }
+	elsif ($c =~ s{^\s*($LabelRE)(?=(?:\s|<tab/>)+)}{}i)                                                                     { $label = $1; }
 	else { return ('', $c); }
 
 	$c =~ s{^(?:\s|<tab/>|<(strong|bold|italic)>\s*(?:<tab/>)?\s*</\1>)+}{}i;
