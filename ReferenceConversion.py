@@ -390,6 +390,24 @@ _SC_SMALL_WORDS = frozenset({
 })
 
 
+def _looks_title_case(text: str) -> bool:
+    """True when most content words (after the first word / subtitle start) are
+    capitalised, i.e. the title really is in Title Case."""
+    considered = caps = 0
+    after_mark = True
+    for tok in re.findall(r"[\w'’-]+|[:?!—]", text):
+        if tok in (":", "?", "!", "—"):
+            after_mark = True
+            continue
+        if after_mark:
+            after_mark = False
+            continue
+        if len(tok) > 3 and tok.lower() not in _SC_SMALL_WORDS and not tok.isupper() and tok[0].isalpha():
+            considered += 1
+            caps += tok[0].isupper()
+    return considered >= 2 and caps / considered >= 0.75
+
+
 def _to_sentence_case(text: str) -> str:
     """
     Sentence case conversion that preserves proper nouns and acronyms.
@@ -511,10 +529,19 @@ def _to_sentence_case(text: str) -> str:
                             result = result[:ent.start_char] + ent.text + result[ent.end_char:]
             except Exception as ner_exc:
                 logger.debug(f"NER processing failed ({ner_exc}); continuing with dictionary-only approach.")
+    elif not _looks_title_case(text):
+        # Already sentence case: the capitals that are there are deliberate
+        # (proper nouns such as "Donald Trump", "Canadian") — keep them all.
+        result = text[0].upper() + text[1:] if text[0].islower() else text
     else:
         words = text.split(" ")
         result_words = []
         for i, word in enumerate(words):
+            _bare = re.sub(r"^[^\w]+|[^\w]+$", "", word)
+            if i > 0 and (_bare == "I" or (_bare and _bare.lower() in (_PROPER_NOUN_CANONICAL or {}))):
+                # pronoun "I" and known proper nouns are never lowercased
+                result_words.append(word)
+                continue
             _is_mixed = len(word) > 1 and any(c.islower() for c in word[1:]) and any(c.isupper() for c in word[1:])
             if i == 0:
                 if _is_mixed:
@@ -1185,11 +1212,12 @@ def _append_hyperlink(para, text: str, url: str, doc=None, style_name: Optional[
     return hyperlink
 
 
-def _append_segment(para, text: str, style_name: Optional[str], doc=None, styles=None, allow_hyperlink: bool = True):
+def _append_segment(para, text: str, style_name: Optional[str], doc=None, styles=None, allow_hyperlink: bool = True,
+                    force_italic: bool = False):
     if not text:
         return
     text = _strip_invalid_xml_chars(text)
-    italic = style_name in _ITALIC_STYLES
+    italic = force_italic or style_name in _ITALIC_STYLES
     target = _style_link_target(style_name, text) if allow_hyperlink else ""
     if target:
         try:
@@ -1256,19 +1284,26 @@ def _write_styled_runs(para, segments: List[Tuple[str, Optional[str]]], doc=None
     except ImportError:
         use_track_changes = False
 
+    # Italic words inside a title keep the title's character style (they used
+    # to get no style, so only the spaces between them were coloured).
+    # Only the colour (character style) is applied here — no italic is added.
+    from ref_value_add import resolve_inline_italic
+    resolved = [(t, st, False) for t, st, _ in resolve_inline_italic(segments)]
+
     if not use_track_changes:
-        for text, style_name in segments:
-            _append_segment(para, text, style_name, doc=doc, styles=styles, allow_hyperlink=True)
+        for text, style_name, force_it in resolved:
+            _append_segment(para, text, style_name, doc=doc, styles=styles, allow_hyperlink=True,
+                            force_italic=force_it)
         return
 
     import difflib
 
     new_full_text = ""
-    style_map = []
-    for text, style_name in segments:
+    style_map = []   # (style, force_italic) per character
+    for text, style_name, force_it in resolved:
         if not text: continue
         new_full_text += text
-        style_map.extend([style_name] * len(text))
+        style_map.extend([(style_name, force_it)] * len(text))
 
     matcher = difflib.SequenceMatcher(None, original_text, new_full_text)
 
@@ -1283,8 +1318,9 @@ def _write_styled_runs(para, segments: List[Tuple[str, Optional[str]]], doc=None
                 if is_end or style_changed:
                     chunk = segment_text[chunk_start:k]
                     if chunk:
-                        style = segment_styles[chunk_start]
-                        _append_segment(para, chunk, style, doc=doc, styles=styles, allow_hyperlink=True)
+                        style, force_it = segment_styles[chunk_start]
+                        _append_segment(para, chunk, style, doc=doc, styles=styles, allow_hyperlink=True,
+                                        force_italic=force_it)
                     chunk_start = k
         elif opcode == 'delete':
             deleted_chunk = original_text[i1:i2]
@@ -1302,13 +1338,14 @@ def _write_styled_runs(para, segments: List[Tuple[str, Optional[str]]], doc=None
                 if is_end or style_changed:
                     chunk = segment_text[chunk_start:k]
                     if chunk:
-                        style = segment_styles[chunk_start]
+                        style, force_it = segment_styles[chunk_start]
                         if style:
                             _ensure_style(doc, styles, style)
                         try:
                             add_tracked_text(para, chunk, style=style, author="S4C Reference Converter", doc=doc)
                         except Exception:
-                            _append_segment(para, chunk, style, doc=doc, styles=styles, allow_hyperlink=False)
+                            _append_segment(para, chunk, style, doc=doc, styles=styles, allow_hyperlink=False,
+                                            force_italic=force_it)
                     chunk_start = k
 
 
@@ -1802,6 +1839,11 @@ def _style_link_target(style_name: Optional[str], text: str) -> str:
 
 def _normalize_reference_metadata(metadata: Optional[Dict]) -> Dict:
     meta = dict(metadata or {})
+    # DB records (CrossRef) can carry HTML entities, e.g. "Køn &amp; Forskning"
+    import html as _html
+    for _k, _v in list(meta.items()):
+        if isinstance(_v, str) and "&" in _v and ";" in _v:
+            meta[_k] = _html.unescape(_v)
     meta["bib_doi"] = _normalize_doi_value(meta.get("bib_doi", ""))
     meta["bib_url"] = _normalize_url_value(meta.get("bib_url", ""))
     if meta.get("bib_fpage") and meta.get("bib_lpage"):
@@ -2309,6 +2351,22 @@ def _is_url(value: str) -> bool:
 
 
 
+def _publisher_is_author(publisher: str, segs) -> bool:
+    """True when the publisher only repeats the (group) author, or is 'Author'."""
+    pub = (publisher or "").strip().rstrip(".")
+    if not pub:
+        return False
+    if pub.lower() == "author":
+        return True
+    def _key(t: str) -> str:
+        t = re.sub(r"\b(and|et)\b", " ", t.lower())
+        return re.sub(r"[^\w]+", "", t)
+    authors = [t for t, st in segs if st in ("bib_organization", "bib_surname")]
+    if not authors:
+        return False
+    return _key(pub) == _key(" ".join(authors)) or _key(pub) in {_key(a) for a in authors}
+
+
 def build_segments_apa(meta: Dict, gemini_text: str = "", italic_words: frozenset = frozenset()) -> List[Tuple[str, Optional[str]]]:
     segs: List[Tuple[str, Optional[str]]] = []
     ref_type = (meta.get("bib_reftype") or "journal").lower()
@@ -2463,7 +2521,7 @@ def build_segments_apa(meta: Dict, gemini_text: str = "", italic_words: frozense
             clean_title = _to_sentence_case(display_title.rstrip("."))
             segs.append((clean_title, "bib_book"))
             _edi = meta.get("bib_editionno") or ""
-            if not (_edi and _ordinal(_edi) not in ("1st", "1", "first")):
+            if not (_edi and _ordinal(_edi) not in ("1st", "1", "first")) and not re.search(r'[?!]$', clean_title):
                 segs.append((".", None))
 
     elif main_title:
@@ -2562,7 +2620,7 @@ def build_segments_apa(meta: Dict, gemini_text: str = "", italic_words: frozense
                               not meta.get("bib_organization") and
                               not meta.get("bib_institution") and
                               not (meta.get("bib_surname") if not meta.get("bib_fname") else ""))
-        if publisher and not org_used_as_author:
+        if publisher and not org_used_as_author and not _publisher_is_author(publisher, segs):
             segs.append((" ", None))
             segs.append((publisher, "bib_publisher"))
             segs.append((".", None))
@@ -2641,7 +2699,9 @@ def build_segments_apa(meta: Dict, gemini_text: str = "", italic_words: frozense
         inst      = _raw_inst if _raw_inst.strip() == "Author" else _strip_publisher_suffixes(_raw_inst)
         if repnum:
             segs.append((" (Report No. " + repnum + ").", None))
-        if inst:
+        # APA 7: leave the publisher out when it is the same as the author
+        # (and never print the APA 6 placeholder "Author").
+        if inst and not _publisher_is_author(inst, segs):
             segs.append((" ", None))
             segs.append((inst, "bib_institution"))
             segs.append((".", None))
@@ -2685,6 +2745,65 @@ class ConversionLogEntry:
         return "\n".join(lines)
 
 
+_REF_PARA_STYLES = frozenset({"REF-U", "REF-N", "REF", "Reference-Alphabetical", "Reference-Numbered"})
+
+
+# ─────────────────────────────────────────────
+# VALUE-ADD (Auto) — apply one reference
+# ─────────────────────────────────────────────
+
+def _apply_value_add(doc, para, raw_text: str, segs, metadata: Dict, ref_type: str,
+                     vocab: set, task: dict, ai_ok: bool = True,
+                     extra_comment: Optional[str] = None, color_only: bool = False) -> Dict:
+    """Plan + write one reference in value-add mode, add review comments.
+
+    Returns {'text': final text, 'notes': log notes, 'record': json record}."""
+    from ref_value_add import plan_value_add, write_value_add
+
+    count = task.get('count')
+    verified = task.get('doi_verified')
+    candidate = task.get('doi_candidate')
+    db_match = task.get('db_match') or {}
+    db_src = {"pubmed": "PubMed", "doi_pubmed": "PubMed", "crossref": "CrossRef",
+              "doi_crossref": "CrossRef"}.get((task.get('db_source') or '').lower(), "database")
+    va = plan_value_add(raw_text, segs, metadata or {}, ref_type, vocab,
+                        verified_doi=verified, ai_ok=ai_ok, color_only=color_only,
+                        db_match=db_match)
+    done, why = write_value_add(para, doc, raw_text, va.chunks)
+
+    comments = list(va.comments)
+    if extra_comment:
+        comments.insert(0, extra_comment)
+    doi_added = any(a.startswith(("verified DOI added", "DOI added from database",
+                                  "DOI corrected from database")) for a in va.accepted)
+    has_src_doi = bool(re.search(r'10\.\d{4,9}/', raw_text))
+    if db_match.get('verified') and db_match.get('doi') and not doi_added and not has_src_doi:
+        why_not = ("tagging only for this reference" if va.tier != "A" or (ref_type or "") != "journal"
+                   else "the reference already has a URL")
+        comments.append(f"DOI found in {db_src} (exact match) but not added — {why_not}: "
+                        f"https://doi.org/{db_match['doi']}")
+    elif candidate and not doi_added:
+        comments.append(f"Possible DOI from {db_src} — not added because the record does not match "
+                        f"exactly ({db_match.get('reason') or 'details differ'}): https://doi.org/{candidate}")
+    if not done:
+        comments.append(f"Not tagged automatically ({why}).")
+    if comments:
+        _add_review_comment(doc, para, "Please check: " + " | ".join(comments))
+
+    final_text = va.final_text if done else raw_text
+    notes = (f"value-add tier {va.tier} ({va.tier_reason}); "
+             f"applied: {va.accepted or 'none'}; not applied: {va.rejected[:15] or 'none'}"
+             + ("" if done else f"; NOT WRITTEN: {why}"))
+    logger.info(f"  [{count}] [Value-add] tier {va.tier}: {len(va.accepted)} applied, "
+                f"{len(va.rejected)} rejected{'' if done else ' — not written: ' + why}")
+    return {
+        'text': final_text,
+        'notes': notes,
+        'record': {"tier": va.tier, "tier_reason": va.tier_reason, "written": done,
+                   "applied": va.accepted, "not_applied": va.rejected, "comments": comments},
+    }
+
+
 # ─────────────────────────────────────────────
 # MAIN PROCESSOR
 # ─────────────────────────────────────────────
@@ -2696,8 +2815,12 @@ def process_conversion(
     target_style: str = "APA",
     model_name: str = DEFAULT_MODEL,
     prefer_gemini_output: bool = True,
+    color_only: bool = False,
 ) -> Dict[str, Path]:
+    """color_only=True (Step 4): colour-tag every reference, never change text."""
     input_docx = Path(input_docx)
+    if color_only:
+        target_style = "Auto"
     if not input_docx.exists():
         raise FileNotFoundError(f"Input file not found: {input_docx}")
 
@@ -2742,6 +2865,20 @@ def process_conversion(
 
     from concurrent.futures import ThreadPoolExecutor, as_completed
     from ReferencesStructing import find_best_metadata_for_reference
+
+    # Value-add mode (Step 3 "Auto"): keep the source text, add colour tagging,
+    # change text only when the change is certain. See ref_value_add.py.
+    value_add = (target_style == "AUTO") or color_only
+    doc_vocab: set = set()
+    if value_add:
+        from ref_value_add import build_doc_vocabulary
+        doc_vocab = build_doc_vocabulary(doc)
+        log_header.insert(-2, "Mode:          colour only (Step 4) — no text edits" if color_only else
+                              "Mode:          value-add (text kept; colour tagging; certain fixes only)")
+    va_refs: List[Tuple[int, object, str]] = []   # (doc_index, para, final text)
+    has_ref_markers = any("<ref-open>" in p.text.lower() for p in doc.paragraphs)
+    if not has_ref_markers:
+        logger.info("No <ref-open> markers found — using REF-U / REF-N paragraph styles to find references.")
 
     tasks = []
 
@@ -2797,7 +2934,10 @@ def process_conversion(
             if not raw_text:
                 continue
 
-        if ref_section_depth == 0 and not is_cgrn_para:
+        # Documents without <ref-open>/<ref-close> markers (e.g. reference-only
+        # files): use the reference paragraph styles instead.
+        is_styled_ref = (not has_ref_markers and para_style_name_check in _REF_PARA_STYLES)
+        if ref_section_depth == 0 and not is_cgrn_para and not is_styled_ref:
             continue
         if len(raw_text) < 15:
             continue
@@ -2870,6 +3010,16 @@ def process_conversion(
         cr_item = None
         try:
             temp_cr, source_db, score = find_best_metadata_for_reference(raw_text, detected_source.value)
+            if value_add:
+                from ref_value_add import verify_db_match, check_db_doi
+                task['db_match'] = verify_db_match(raw_text, temp_cr)
+                task['db_source'] = source_db
+                if not task['db_match']['verified'] and not color_only:
+                    from ref_value_add import second_chance_lookup
+                    _rec, _m = second_chance_lookup(raw_text)
+                    if _rec is not None:
+                        task['db_match'], task['db_source'] = _m, 'crossref'
+                task['doi_verified'], task['doi_candidate'] = check_db_doi(raw_text, temp_cr)
             if temp_cr:
                 is_journal = (
                     'pubmed' in source_db.lower()
@@ -2984,11 +3134,31 @@ def process_conversion(
         count           = task['count']
         raw_text        = task['raw_text']
         para            = task['para_obj']
-        result          = task['result']
-        detected_source = task['detected_source']
+        result          = task.get('result')
+        detected_source = task.get('detected_source') or detect_source_style(raw_text)
 
         if task.get('skip'):
             logger.info(f"  [{count}] Skipping: kept original formatting.")
+            continue
+
+        if not result and value_add:
+            # No AI result: still colour-tag the reference with the local tagger
+            # (text is never changed in this case).
+            from ref_value_add import fallback_segments
+            fb_segs = fallback_segments(raw_text)
+            final_va = _apply_value_add(
+                doc, para, raw_text, fb_segs, {}, "unknown", doc_vocab, task, ai_ok=False,
+                color_only=color_only,
+                extra_comment="AI conversion failed — tagged locally, please check the colour tags.",
+            )
+            va_refs.append((task['doc_index'], para, final_va['text']))
+            error_count += 1
+            log_entries.append(ConversionLogEntry(
+                original=raw_text, converted=final_va['text'], ref_type="unknown",
+                source_style=detected_source.value, target_style=target_style,
+                notes=final_va['notes'],
+                error=task.get('error_detail') or "AI conversion failed (tagged locally)",
+            ))
             continue
 
         if not result:
@@ -3379,6 +3549,46 @@ def process_conversion(
             log_entries.append(entry)
             continue
 
+        if value_add and resolved_target in ("APA", "AMA"):
+            # Same proposal as the conversion path, but used only for tagging and
+            # as a source of candidate fixes; the guard decides what is applied.
+            va_segs = list(rebuilt_segs) if rebuilt_segs else []
+            try:
+                if metadata and metadata.get("bib_reftype"):
+                    if resolved_target == "AMA":
+                        va_segs = build_segments_ama(metadata, gemini_out)
+                    else:
+                        va_segs = build_segments_apa(metadata, gemini_out,
+                                                     italic_words=task.get('italic_words', frozenset()))
+                    if len("".join(t for t, _ in va_segs).strip()) < 10:
+                        va_segs = []
+            except Exception as _meta_err:
+                logger.warning(f"  [{count}] Metadata segment build failed ({_meta_err}).")
+                va_segs = []
+            if not va_segs and final_text:
+                va_segs = _parse_gemini_output_to_segments(final_text)
+            ai_ok = bool(va_segs)
+            if not va_segs:
+                from ref_value_add import fallback_segments
+                va_segs = fallback_segments(raw_text)
+            final_va = _apply_value_add(doc, para, raw_text, va_segs, metadata, ref_type,
+                                        doc_vocab, task, ai_ok=ai_ok, color_only=color_only)
+            va_refs.append((task['doc_index'], para, final_va['text']))
+            converted_count += 1
+            log_entries.append(ConversionLogEntry(
+                original=raw_text, converted=final_va['text'], ref_type=ref_type,
+                source_style=detected_source.value, target_style=target_style,
+                notes=final_va['notes'],
+            ))
+            json_records.append({
+                "index": count, "ref_type": ref_type,
+                "source_style": detected_source.value, "target_style": target_style,
+                "original": raw_text, "converted": final_va['text'],
+                "ai_proposal": final_text, "notes": notes, "metadata": metadata,
+                "value_add": final_va['record'],
+            })
+            continue
+
         try:
             if resolved_target == "CGRN":
                 _write_cgrn_runs(para, final_text, doc=doc, original_text=raw_text)
@@ -3441,6 +3651,28 @@ def process_conversion(
             "validation_findings": [f.__dict__ for f in val_findings],
         })
         logger.info(f"  ✓ [{ref_type}] → {final_text[:80]}...")
+
+    if value_add and va_refs:
+        # List-level checks — flagged with a comment, never changed.
+        from ref_value_add import list_level_comments
+        va_refs.sort(key=lambda r: r[0])
+        # One list per reference section: split where a heading or other text
+        # paragraph sits between two references (e.g. two chapters in one file).
+        ref_idx = {r[0] for r in va_refs}
+        all_paras = doc.paragraphs
+        groups: List[List[Tuple[int, object, str]]] = []
+        for r in va_refs:
+            if groups:
+                prev = groups[-1][-1][0]
+                between = [all_paras[k].text.strip() for k in range(prev + 1, r[0]) if k not in ref_idx]
+                if any(t and not re.fullmatch(r'(?i)<ref-(open|close)>', t) for t in between):
+                    groups.append([])
+            else:
+                groups.append([])
+            groups[-1].append(r)
+        for grp in groups:
+            for i, msgs in list_level_comments([t for _, _, t in grp]).items():
+                _add_review_comment(doc, grp[i][1], "Please check: " + " | ".join(msgs))
 
     doc.save(output_docx_path)
     logger.info(f"Saved converted document: {output_docx_path}")

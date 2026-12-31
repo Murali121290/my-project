@@ -3465,8 +3465,9 @@ def process_structuring_job(job_id, unique_folder, saved, combined_dashboard, bo
         run_validation = options.get('run_validation', False)
         run_name_year = options.get('run_name_year', False)
         run_gemini = options.get('run_gemini', False)
+        run_color_only = options.get('run_color_only', False)
 
-        if run_validation or run_name_year or run_gemini:
+        if run_validation or run_name_year or run_gemini or run_color_only:
             update_progress({"status": "Structuring complete. Starting Reference Validation Pipeline...", "step": "Validating", "current": total_files, "files_done": total_files})
 
             # Create original_filenames from output_files so we know what they are
@@ -3968,6 +3969,7 @@ def structuring_job():
         'run_validation': str(request.form.get('run_validation')).lower() in ['true', 'on', '1'],
         'run_name_year': str(request.form.get('run_name_year_validation')).lower() in ['true', 'on', '1'],
         'run_gemini': str(request.form.get('run_gemini')).lower() in ['true', 'on', '1'],
+        'run_color_only': str(request.form.get('run_color_only')).lower() in ['true', 'on', '1'],
         'target_style': request.form.get('target_style', 'Auto'),
         'citation_format': request.form.get('citation_format', 'auto')
     }
@@ -4406,6 +4408,7 @@ def process_validation_job(job_id, processing_dir, file_paths, original_filename
         run_validation = options.get('run_validation', False)
         run_name_year = options.get('run_name_year', False)
         run_gemini = options.get('run_gemini', False)
+        run_color_only = options.get('run_color_only', False)
         target_style = options.get('target_style', 'Auto')
         
         is_report_only = options.get('is_report_only', False)
@@ -4482,16 +4485,20 @@ def process_validation_job(job_id, processing_dir, file_paths, original_filename
                 # -------------------------------------------------
                 # 1b. Conversion (Separate Step)
                 # -------------------------------------------------
-                if run_gemini:
-                    update_progress({"status": "Converting...", "step": "Converting"})
-                    log_buffer.append("\n--- CONVERSION ---")
+                if run_gemini or run_color_only:
+                    # Step 4 (colour only) replaces Step 3 when both are ticked:
+                    # it never changes text, so running Step 3 first would defeat it.
+                    update_progress({"status": "Colour tagging..." if run_color_only else "Converting...",
+                                     "step": "Converting"})
+                    log_buffer.append("\n--- COLOUR TAGGING (STEP 4) ---" if run_color_only else "\n--- CONVERSION ---")
                     try:
                         from ReferenceConversion import process_conversion
                         # source_style="Auto" auto-detects per reference; target_style is the desired output format
-                        # "Auto" means keep each reference in its detected style (validate, don't convert)
+                        # "Auto" = value-add: keep text, colour-tag, apply only certain fixes
                         # Only convert when user explicitly chose "AMA" or "APA" as target
-                        conv_target = target_style if target_style in ("AMA", "APA") else "Auto"
-                        conv_res = process_conversion(Path(current_filepath), Path(file_output_dir), source_style="Auto", target_style=conv_target)
+                        conv_target = target_style if (target_style in ("AMA", "APA") and not run_color_only) else "Auto"
+                        conv_res = process_conversion(Path(current_filepath), Path(file_output_dir), source_style="Auto",
+                                                      target_style=conv_target, color_only=run_color_only)
                         
                         if conv_res.get('log_file') and conv_res.get('log_file').exists():
                             with open(conv_res.get('log_file'), 'r', encoding='utf-8') as lf:
@@ -4802,6 +4809,7 @@ def validate_file():
                 'run_structuring': str(request.form.get('run_structuring')).lower() in ['true', 'on', '1'],
                 'run_name_year': str(request.form.get('run_name_year_validation')).lower() in ['true', 'on', '1'],
                 'run_gemini': str(request.form.get('run_gemini')).lower() in ['true', 'on', '1'],
+                'run_color_only': str(request.form.get('run_color_only')).lower() in ['true', 'on', '1'],
                 'target_style': request.form.get('target_style', 'Auto'),
                 'citation_format': request.form.get('citation_format', 'auto')
             }

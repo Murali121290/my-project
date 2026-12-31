@@ -3197,6 +3197,11 @@ def find_best_metadata_for_reference(raw_ref: str, style_name: str) -> Tuple[Opt
         if re.search(r'\b\d+\s*\(\d+\)\s*:\s*\d+', t) or re.search(r'\b\d+\s*:\s*\d+[-–]\d+', t):
             if 'in:' not in tl and '(eds' not in tl:
                 return None # Defer to API / fallback as Journal
+        # APA journal pattern "10(4), 373–390" — a journal article even when the
+        # title has book-like words (e.g. "local press coverage")
+        if re.search(r'\b\d+\s*\(\s*[\w\-–‑/ ]{1,15}\)\s*,\s*[A-Za-z]?\d+\s*[-–‑]\s*[A-Za-z]?\d+', t):
+            if 'in:' not in tl and '(eds' not in tl and '(ed.' not in tl:
+                return None # Defer to API / fallback as Journal
 
         # Explicit Journal Check (Safety)
         if 'journal' in tl or 'doi.org' in tl:
