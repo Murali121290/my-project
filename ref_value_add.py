@@ -109,6 +109,88 @@ def _tokens(text: str) -> List[str]:
     return _TOKEN_RE.findall(text)
 
 
+_MATCH_MAP = {"‘": "'", "’": "'", "“": '"', "”": '"', "–": "-", "—": "-",
+              "‐": "-", "‑": "-", " ": " "}
+# styles that name the source (colour may be extended over a shortened name)
+_SOURCE_STYLES = frozenset({"bib_publisher", "bib_journal", "bib_institution"})
+# types whose source part is always tagged by the proposal
+_JOURNAL_LIKE = frozenset({"journal"})
+_NAME_STYLES = frozenset({"bib_surname", "bib_fname", "bib_ed-surname", "bib_ed-fname"})
+# style for an untagged source part, by reference type (None = leave it)
+_FALLBACK_SOURCE = {"website": "bib_journal", "report": "bib_institution", "thesis": None}
+
+
+def _norm_match(text: str) -> str:
+    """Case / quote / dash folding that keeps every character in place."""
+    out = []
+    for c in text or "":
+        c = _MATCH_MAP.get(c, c)
+        low = c.lower()
+        out.append(low if len(low) == 1 else c)
+    return "".join(out)
+
+
+_PARTICLES = frozenset({"de", "van", "von", "der", "den", "da", "di", "du", "la", "le", "del", "della",
+                        "dos", "das", "ten", "ter", "bin", "ibn", "al", "el", "st."})
+_ORG_WORDS = frozenset({
+    "association", "foundation", "institute", "institution", "university", "department", "organization",
+    "organisation", "agency", "centre", "center", "centers", "council", "society", "ministry", "fund",
+    "government", "office", "committee", "board", "commission", "college", "services", "service",
+    "health", "national", "international", "group", "inc", "ltd", "corporation", "company", "network",
+    "alliance", "coalition", "federation", "bureau", "authority", "trust", "statistics", "nations",
+    "union", "league", "academy", "press", "hospital", "clinic", "program", "programme", "project",
+    "team", "consortium", "partnership", "initiative", "school", "library", "museum", "news", "times"})
+
+
+def _name_word(w: str) -> bool:
+    w2 = w.replace("'", "").replace("’", "").replace("-", "")
+    return bool(w2) and w2.isalpha() and w[0].isupper() and not (len(w) > 1 and w.isupper())
+
+
+def _surnameish(t: str) -> bool:
+    """'Hantool', 'Al-Alaboush', 'Singh Kaswan', 'de Beaumont'."""
+    words = t.split()
+    if not words or len(words) > 4:
+        return False
+    if any(w.lower().strip(".,") in _ORG_WORDS for w in words):
+        return False
+    return any(_name_word(w) for w in words) and all(_name_word(w) or w.lower() in _PARTICLES for w in words)
+
+
+def _initials(t: str) -> bool:
+    """'D. A.', 'E.-S.', 'J. A. J.', 'Y. M.' (also with Jr.)."""
+    t = re.sub(r",?\s*(?:Jr|Sr|II|III)\.?$", "", t.strip())
+    return bool(re.fullmatch(r"[A-Z][a-z]?\.(?:[\s\-]*[A-Z][a-z]?\.)*", t))
+
+
+def _direct_name(t: str) -> Optional[Tuple[int, int]]:
+    """'Ellen M. Harper' -> (end of given names, start of surname) offsets."""
+    words = list(re.finditer(r"\S+", t))
+    if len(words) < 2 or len(words) > 5:
+        return None
+    if any(w.group(0).lower().strip(".,") in _ORG_WORDS for w in words):
+        return None
+    # surname starts at the last word, or at a particle before it
+    s = len(words) - 1
+    while s - 1 >= 1 and words[s - 1].group(0).lower() in _PARTICLES:
+        s -= 1
+    given, sur = words[:s], words[s:]
+    if not _name_word(given[0].group(0)):
+        return None
+    for w in given[1:]:
+        g = w.group(0)
+        if not (_name_word(g) or re.fullmatch(r"[A-Z]\.(?:-?[A-Z]\.)*", g)):
+            return None
+    if not _name_word(sur[-1].group(0)):
+        return None
+    return given[-1].end(), sur[0].start()
+
+
+def _org_key(text: str) -> str:
+    k = _fold(text)
+    return re.sub(r"^the\s+", "", k)
+
+
 def _fold(text: str) -> str:
     """Lowercase, strip accents/punctuation and squash spaces (for matching)."""
     t = unicodedata.normalize("NFKD", text or "")
@@ -243,98 +325,190 @@ def _clean_doi(value: str) -> str:
     return v.rstrip(".")
 
 
-def verify_db_match(raw_text: str, cr: Optional[Dict]) -> Dict:
-    """Check a PubMed / CrossRef record against the reference.
+JOURNAL_TYPES = frozenset({"journal-article", "journal", ""})
+BOOK_TYPES = frozenset({"book", "monograph", "edited-book", "reference-book", "book-set", "book-series"})
+CHAPTER_TYPES = frozenset({"book-chapter", "book-section", "book-part", "reference-entry"})
+CONFIDENT = 0.85
 
-    Returns {'verified': bool, 'doi', 'issue', 'volume', 'fpage', 'reason'}.
-    verified only when the record matches the reference exactly: title,
-    first author, year (print, online or issued date), volume and first page.
-    Only then may the DOI and issue number be added or corrected."""
-    out = {"verified": False, "doi": None, "issue": None, "volume": None, "fpage": None, "reason": ""}
+
+def _ratio(a: str, b: str) -> float:
+    a, b = _fold(a), _fold(b)
+    if not a or not b:
+        return 0.0
+    return difflib.SequenceMatcher(None, a, b).ratio()
+
+
+def _first(v) -> str:
+    if isinstance(v, list):
+        return str(v[0]) if v else ""
+    return str(v or "")
+
+
+def _src_fields(raw: str, meta: Optional[Dict]) -> Dict[str, str]:
+    """Title / journal / volume / pages of the SOURCE reference (from the AI
+    metadata when available, checked against the raw text)."""
+    meta = meta or {}
+    f = {
+        "title": meta.get("bib_article") or meta.get("bib_chaptertitle") or meta.get("bib_title") or meta.get("bib_book") or "",
+        "journal": meta.get("bib_journal") or "",
+        "publisher": meta.get("bib_publisher") or "",
+        "volume": "", "fpage": "",
+    }
+    if not f["title"]:
+        m = re.search(r"\)\.\s+(.+?[.?!])(?:\s|$)", raw)
+        f["title"] = m.group(1).rstrip(".") if m else ""
+    vol = str(meta.get("bib_volume") or "").strip()
+    if vol and re.search(r"(?<![\w.])" + re.escape(vol) + r"(?![\w])", raw):
+        f["volume"] = vol
+    fp = str(meta.get("bib_fpage") or "").strip()
+    if fp and re.search(r"(?<![\w])" + re.escape(fp) + r"(?![\w])", raw):
+        f["fpage"] = fp
+    if not f["fpage"]:
+        m = re.search(r",\s*([A-Za-z]?\d+)\s*[-–‑]\s*[A-Za-z]?\d+\s*\.?\s*(?:https?://\S+|doi:\S+)?\s*$", raw)
+        if m:
+            f["fpage"] = m.group(1)
+    # Journal name and volume straight from the text: "... Title. Journal, 22(4), 1–9."
+    if not f["volume"] or not f["journal"]:
+        lo = raw.find(f["title"]) + len(f["title"]) if f["title"] and f["title"] in raw else 0
+        m = re.search(r"(?:^|[.?!])\s+([^.]{2,120}?),\s*(\d+)\s*(?:\([^)]*\))?\s*(?:[,.]|$)", raw[lo:])
+        if m:
+            f["journal"] = f["journal"] or m.group(1).strip()
+            f["volume"] = f["volume"] or m.group(2)
+    return f
+
+
+def verify_db_match(raw_text: str, cr: Optional[Dict], meta: Optional[Dict] = None,
+                    kind: str = "journal") -> Dict:
+    """Score a PubMed / CrossRef record against the reference.
+
+    level 'strict'    title, first author, year, volume and first page all
+                      match exactly -> may ADD and CORRECT DOI / issue
+    level 'confident' score >= 85% on title, first author, year, journal and
+                      volume (book: title, author, year, publisher) and no
+                      conflict -> may only ADD what is missing (pages, issue,
+                      DOI)
+    A conflict (different year, first author, volume or first page) always
+    rejects the record: it is a different work."""
+    out = {"verified": False, "level": None, "score": 0.0, "doi": None, "issue": None,
+           "volume": None, "fpage": None, "lpage": None, "page": None, "kind": kind, "reason": ""}
     if not cr:
         out["reason"] = "no database record"
         return out
     out["doi"] = _clean_doi(cr.get("DOI") or cr.get("doi") or "") or None
     db_type = (cr.get("type") or "").lower()
-    if db_type and db_type not in ("journal-article", "journal"):
-        out["reason"] = f"database record is '{db_type}', not a journal article"
+    allowed = {"journal": JOURNAL_TYPES, "book": BOOK_TYPES, "chapter": CHAPTER_TYPES}[kind]
+    if db_type not in allowed and not (kind != "journal" and db_type == ""):
+        out["reason"] = f"database record is '{db_type or 'unknown'}', not a {kind}"
         return out
+    src = _src_fields(raw_text, meta)
     raw_f = _fold(raw_text)
-    title = cr.get("title") or ""
-    if isinstance(title, list):
-        title = title[0] if title else ""
-    if not title or _fold(title) not in raw_f:
-        out["reason"] = "title differs"
-        return out
-    authors = cr.get("author") or []
+    db_title = _first(cr.get("title"))
+    if kind == "chapter":
+        db_title = db_title or _first(cr.get("container-title"))
+    t_contained = bool(db_title) and len(_fold(db_title)) >= 12 and _fold(db_title) in raw_f
+    title_sim = 1.0 if t_contained else _ratio(db_title, src["title"])
+    # gates
+    authors = cr.get("author") or cr.get("editor") or []
     fam = ""
     if authors:
         a0 = authors[0]
-        fam = (a0.get("family") or "") if isinstance(a0, dict) else str(a0).split("|")[0]
-    if not fam or _fold(fam) not in _fold(raw_text[:100]):
-        out["reason"] = "first author differs"
-        return out
+        fam = (a0.get("family") or a0.get("name") or "") if isinstance(a0, dict) else str(a0).split("|")[0]
+    author_ok = bool(fam) and _fold(fam) in _fold(raw_text[:120])
     years = set()
     for k in ("published-print", "published-online", "issued", "created", "published"):
-        dp = (cr.get(k) or {}).get("date-parts") if isinstance(cr.get(k), dict) else None
+        v = cr.get(k)
+        dp = v.get("date-parts") if isinstance(v, dict) else None
         if dp and dp[0] and dp[0][0]:
             years.add(str(dp[0][0]))
     if cr.get("year"):
         years.add(str(cr.get("year")))
     src_years = set(re.findall(r"\((\d{4})", raw_text))
-    if not years & src_years:
-        out["reason"] = "year differs"
-        return out
+    year_ok = bool(years & src_years)
+    if not author_ok:
+        out["reason"] = "first author differs"; return out
+    if not year_ok:
+        out["reason"] = "year differs"; return out
+    if title_sim < 0.80:
+        out["reason"] = f"title differs ({title_sim:.0%})"; return out
     vol = str(cr.get("volume") or "").strip()
-    if not vol or not re.search(r"(?<![\w.])" + re.escape(vol) + r"(?![\w])", raw_text):
-        out["reason"] = "volume differs or missing"
-        return out
     page = str(cr.get("page") or "").strip()
     fpage = re.split(r"[-–]", page)[0].strip() if page else ""
-    if not fpage or not re.search(r"(?<![\w])" + re.escape(fpage) + r"(?![\w])", raw_text):
-        out["reason"] = "first page differs or missing"
-        return out
+    lpage = re.split(r"[-–]", page)[1].strip() if page and re.search(r"[-–]", page) else ""
+    if src["volume"] and vol and src["volume"] != vol:
+        out["reason"] = f"volume differs ({src['volume']} vs {vol})"; return out
+    if src["fpage"] and fpage and src["fpage"].lstrip("0") != fpage.lstrip("0"):
+        out["reason"] = f"first page differs ({src['fpage']} vs {fpage})"; return out
+    # score
+    if kind == "journal":
+        db_j = _first(cr.get("container-title"))
+        short_j = _first(cr.get("short-container-title"))
+        j_sim = max(_ratio(db_j, src["journal"]), _ratio(short_j, src["journal"]),
+                    1.0 if db_j and _fold(db_j) in raw_f else 0.0)
+        vol_sc = 1.0 if (vol and src["volume"] == vol) else 0.0
+        score = 0.35 * title_sim + 0.20 + 0.15 + 0.15 * j_sim + 0.15 * vol_sc
+    else:
+        pub = _first(cr.get("publisher"))
+        p_sim = max(_ratio(pub, src["publisher"]), 1.0 if pub and _fold(pub) in raw_f else 0.0)
+        score = 0.45 * title_sim + 0.25 + 0.15 + 0.15 * p_sim
+    out["score"] = round(score, 3)
+    strict = (kind == "journal" and t_contained and vol and src["volume"] == vol
+              and fpage and src["fpage"] and src["fpage"].lstrip("0") == fpage.lstrip("0"))
     issue = str(cr.get("issue") or "").strip()
-    out.update(verified=True, volume=vol, fpage=fpage, reason="exact match",
+    out.update(volume=vol or None, fpage=fpage or None, lpage=lpage or None, page=page or None,
                issue=issue if re.fullmatch(r"[\w][\w\-–/ ]{0,14}", issue or "") else None)
+    if strict:
+        out.update(verified=True, level="strict", reason="exact match")
+    elif score >= CONFIDENT:
+        out.update(verified=True, level="confident", reason=f"{score:.0%} match")
+    else:
+        out["reason"] = f"match only {score:.0%} (needs 85%)"
     return out
 
 
 _JOURNAL_PATTERN = re.compile(r"\b\d+\s*(?:\(\s*[\w\-–‑/ ]{1,15}\))?\s*,\s*[A-Za-z]?\d+\s*[-–‑]\s*[A-Za-z]?\d+")
 
 
-def second_chance_lookup(raw_text: str) -> Tuple[Optional[Dict], Dict]:
-    """For journal references the general search rejected (e.g. the database
-    stores a shorter title), re-check the CrossRef/PubMed candidates with the
-    strict exact-match rule. Returns (record, match) or (None, match)."""
-    miss = {"verified": False, "doi": None, "issue": None, "volume": None, "fpage": None,
-            "reason": "no database record"}
-    if not _JOURNAL_PATTERN.search(raw_text):
-        return None, miss
+def second_chance_lookup(raw_text: str, meta: Optional[Dict] = None, kind: str = "journal") -> Tuple[Optional[Dict], Dict]:
+    """Re-check PubMed / CrossRef candidates with verify_db_match when the
+    general search found nothing usable (e.g. the database stores a shorter
+    title, or the page numbers are missing in the source)."""
+    miss = {"verified": False, "level": None, "score": 0.0, "doi": None, "issue": None, "volume": None,
+            "fpage": None, "lpage": None, "page": None, "kind": kind, "reason": "no database record"}
     try:
         import ReferencesStructing as R
-        p = R.parse_apa_reference_raw(raw_text)
-        title = p.get("title")
-        title = title[0] if isinstance(title, list) and title else title
-        journal = p.get("container-title")
-        journal = journal[0] if isinstance(journal, list) and journal else journal
+        src = _src_fields(raw_text, meta)
+        title = src["title"]
+        if not title:
+            p = R.parse_apa_reference_raw(raw_text)
+            title = _first(p.get("title"))
         if not title:
             return None, miss
-        cands = []
-        try:
-            for pid in R.pubmed_search_ids(title, journal, p.get("year"), max_results=4):
-                root = R.pubmed_fetch_xml(pid)
-                item = R.pubmed_parse_article_from_xml(root) if root is not None else None
-                if item:
-                    cands.append(R.pubmed_to_crossref_like(item))
-        except Exception:
-            pass
-        cands += R.crossref_search(title, journal, p.get("year"), rows=R.CROSSREF_ROWS) or []
+        year = (re.search(r"\((\d{4})", raw_text) or [None, None])[1]
+        cands: List[Dict] = []
+        if kind == "journal":
+            try:
+                for pid in R.pubmed_search_ids(title, src["journal"] or None, year, max_results=4):
+                    root = R.pubmed_fetch_xml(pid)
+                    item = R.pubmed_parse_article_from_xml(root) if root is not None else None
+                    if item:
+                        c = R.pubmed_to_crossref_like(item)
+                        c["type"] = "journal-article"
+                        cands.append(c)
+            except Exception:
+                pass
+            cands += R.crossref_search(title, src["journal"] or None, year, rows=R.CROSSREF_ROWS) or []
+        else:
+            cands += R.crossref_search(title, None, year, rows=R.CROSSREF_ROWS) or []
+        best, best_m = None, miss
         for c in cands:
-            m = verify_db_match(raw_text, c)
-            if m["verified"]:
-                m["reason"] = "exact match (second check)"
-                return c, m
+            m = verify_db_match(raw_text, c, meta, kind)
+            if m["verified"] and (best is None or (m["level"] == "strict") or m["score"] > best_m["score"]):
+                best, best_m = c, m
+                if m["level"] == "strict":
+                    break
+            elif not best_m.get("verified") and m["score"] > best_m.get("score", 0):
+                best_m = m
+        return best, best_m
     except Exception as exc:
         logger.debug(f"second-chance lookup failed: {exc}")
     return None, miss
@@ -348,81 +522,114 @@ def check_db_doi(raw_text: str, cr: Optional[Dict]) -> Tuple[Optional[str], Opti
     return (m["doi"], None) if m["verified"] else (None, m["doi"])
 
 
+def _en_dash(v: str) -> str:
+    return re.sub(r"(?<=\w)-(?=\w)", "\u2013", v)
+
+
 def _forced_db_edits(raw: str, m: Dict) -> List[Tuple[int, int, str, Optional[str], str]]:
-    """Edits from a verified database match: (start, end, new_text, style, reason)."""
+    """Edits from a verified database match: (start, end, new_text, style, reason).
+
+    confident match: only ADD what is missing (issue, pages, DOI)
+    strict match:    may also CORRECT a different issue or DOI"""
     edits = []
     if not m or not m.get("verified"):
         return edits
-    vol, fpage, issue, doi = m.get("volume"), m.get("fpage"), m.get("issue"), m.get("doi")
-    # ── issue number (after the volume, before the first page) ──
-    pm = None
-    for mm in re.finditer(r"(?<![\w])" + re.escape(fpage) + r"(?![\w])", raw):
-        pm = mm  # last occurrence = the page range
-    if issue and pm:
-        vm = None
-        for mm in re.finditer(r"(?<![\w.])" + re.escape(vol) + r"(?:\s*\(([^)]*)\))?(?=\s*[,.:;])", raw[:pm.start()]):
-            vm = mm
+    strict = m.get("level") == "strict"
+    vol, issue, doi = m.get("volume"), m.get("issue"), m.get("doi")
+    tag = "exact match" if strict else f"{m.get('score', 0):.0%} match"
+    if m.get("kind") == "journal" and vol:
+        # volume(issue) block: after the year, before any URL/DOI
+        yr = re.search(r"\(\d{4}[a-z]?[^)]*\)", raw)
+        lo = yr.end() if yr else 0
+        # never look inside the URL / DOI
+        url = re.search(r"https?://|www\.|doi:|\b10\.\d{4,9}/", raw[lo:], re.I)
+        hi = lo + url.start() if url else len(raw)
+        # the volume follows the journal name: ", 44(3)" — first such place
+        vm = re.search(r"(?<=,)\s*(" + re.escape(vol) + r")(?:\s*\(([^)]*)\))?(?=\s*[,.:;]|\s*$)",
+                       raw[lo:hi])
         if vm:
-            new_issue = re.sub(r"(?<=\d)-(?=\d)", "\u2013", issue)
-            if vm.group(1) is not None:
-                cur = vm.group(1).strip()
-                if cur.replace("\u2013", "-").replace(" ", "").lower() != issue.replace("\u2013", "-").replace(" ", "").lower():
-                    edits.append((vm.start(1), vm.end(1), new_issue, "bib_issue",
-                                  f"issue corrected from database: '{cur}' -> '{new_issue}'"))
-            else:
-                edits.append((vm.end(), vm.end(), f"({new_issue})", "bib_issue",
-                              f"issue added from database: ({new_issue})"))
-    # ── DOI ──
+            vs, ve = lo + vm.start(1), lo + vm.end()
+            g1s = lo + vm.start(2) if vm.group(2) is not None else None
+            g1e = lo + vm.end(2) if vm.group(2) is not None else None
+            after = raw[ve:]
+            has_pages = bool(re.match(r"\s*[,:]\s*(?:Article\s+|Art\.\s*|pp?\.\s*)?[A-Za-z]?\d+", after, re.I))
+            add: List[Tuple[str, Optional[str]]] = []
+            why: List[str] = []
+            if issue:
+                new_issue = _en_dash(issue)
+                if vm.group(2) is not None:
+                    cur = vm.group(2).strip()
+                    if strict and cur.replace("\u2013", "-").replace(" ", "").lower() != issue.replace("\u2013", "-").replace(" ", "").lower():
+                        edits.append((g1s, g1e, new_issue, "bib_issue",
+                                      f"issue corrected from database ({tag}): '{cur}' -> '{new_issue}'"))
+                else:
+                    add += [("(", None), (new_issue, "bib_issue"), (")", None)]
+                    why.append(f"issue added ({new_issue})")
+            if not has_pages and m.get("fpage"):
+                # an article number (no last page, 5+ digits) is "Article 101316" in APA 7
+                lead = ", Article " if (not m.get("lpage") and re.fullmatch(r"e?\d{5,}", m["fpage"])) else ", "
+                add += [(lead, None), (m["fpage"], "bib_fpage")]
+                if m.get("lpage"):
+                    add += [("\u2013", None), (m["lpage"], "bib_lpage")]
+                why.append(f"pages added ({m['fpage']}" + (f"\u2013{m['lpage']}" if m.get("lpage") else "") + ")")
+            if add:
+                edits.append((ve, ve, add, None, " and ".join(why) + f" from database ({tag})"))
+    # DOI
     if doi:
         dm = re.search(r"10\.\d{4,9}/[^\s]+?(?=[.,;]?\s*$|\s)", raw)
         if dm:
-            if dm.group(0).lower() != doi.lower():
+            if strict and dm.group(0).lower() != doi.lower():
                 edits.append((dm.start(), dm.end(), doi, "bib_doi",
-                              f"DOI corrected from database: '{dm.group(0)}' -> '{doi}'"))
+                              f"DOI corrected from database (exact match): '{dm.group(0)}' -> '{doi}'"))
         elif not re.search(r"https?://|www\.", raw):
             body = raw.rstrip()
-            if body.endswith("."):
-                edits.append((len(body), len(body), f" https://doi.org/{doi}", "bib_doi",
-                              f"DOI added from database: {doi}"))
-            else:
-                edits.append((len(body), len(body), f". https://doi.org/{doi}", "bib_doi",
-                              f"DOI added from database: {doi}"))
+            lead = " " if body.endswith(".") else ". "
+            edits.append((len(body), len(body), [(lead, None), (f"https://doi.org/{doi}", "bib_doi")], None,
+                          f"DOI added from database ({tag}): {doi}"))
     return edits
 
 
 def _apply_forced(chunks: List[Chunk], edits) -> List[Chunk]:
-    """Overlay database edits on the planned chunks (original-text positions)."""
+    """Overlay database edits on the planned chunks (original-text positions).
+
+    edit = (start, end, parts, style, reason); parts is a string or a list of
+    (text, style). start == end means a pure insertion."""
     for start, end, new, style, _ in sorted(edits, key=lambda e: -e[0]):
+        parts = new if isinstance(new, list) else [(new, style)]
+        ins = [Chunk(t, st, "ins", start) for t, st in parts if t]
         out: List[Chunk] = []
         placed = False
         for c in chunks:
             if c.kind == "ins":
-                # a proposed insertion inside/at the edited span is superseded
-                if start <= c.src <= end and (start != end or c.src == start):
-                    if "doi.org" in c.text or style == "bib_issue" or start != end:
-                        continue
                 out.append(c)
                 continue
             a, b = c.src, c.src + len(c.text)
-            if b <= start or a >= end:
-                if not placed and start == end and a == start:
-                    out.append(Chunk(new, style, "ins", start)); placed = True
+            if start == end:                                   # insertion
+                if not placed and a < start < b:
+                    out.append(Chunk(c.text[:start - a], c.style, c.kind, a))
+                    out.extend(ins); placed = True
+                    out.append(Chunk(c.text[start - a:], c.style, c.kind, start))
+                    continue
+                if not placed and a >= start:
+                    out.extend(ins); placed = True
                 out.append(c)
-                if not placed and start == end and b == start and a < start:
-                    out.append(Chunk(new, style, "ins", start)); placed = True
                 continue
-            # split the chunk around [start, end)
+            if b <= start or a >= end:                          # outside the span
+                if not placed and a >= end:
+                    out.extend(ins); placed = True
+                out.append(c)
+                continue
             if a < start:
                 out.append(Chunk(c.text[:start - a], c.style, c.kind, a))
             mid_a, mid_b = max(a, start), min(b, end)
             if mid_b > mid_a:
-                out.append(Chunk(c.text[mid_a - a:mid_b - a], style if c.kind == "keep" else c.style, "del", mid_a))
+                out.append(Chunk(c.text[mid_a - a:mid_b - a], c.style, "del", mid_a))
             if not placed and mid_b == end:
-                out.append(Chunk(new, style, "ins", start)); placed = True
+                out.extend(ins); placed = True
             if b > end:
                 out.append(Chunk(c.text[end - a:], c.style, c.kind, end))
         if not placed:
-            out.append(Chunk(new, style, "ins", start))
+            out.extend(ins)
         chunks = out
     return chunks
 
@@ -433,12 +640,14 @@ def _apply_forced(chunks: List[Chunk], edits) -> List[Chunk]:
 
 class _Planner:
     def __init__(self, raw: str, segments, tier: str, vocab: Set[str],
-                 verified_doi: Optional[str]):
+                 verified_doi: Optional[str], ref_type: str = ""):
         self.raw = raw
         self.tier = tier
         self.vocab = vocab
         self.verified_doi = verified_doi
+        self.ref_type = (ref_type or "").lower()
         resolved = resolve_inline_italic(segments)
+        self.resolved = resolved
         self.new_text = "".join(t for t, _, _ in resolved)
         self.new_style: List[Optional[str]] = []
         for t, s, _ in resolved:
@@ -480,7 +689,7 @@ class _Planner:
         considered = caps = 0
         for i in range(title_idx[0], title_idx[-1] + 1):
             tok = self.o_tok[i]
-            if o_styles[i] not in TITLE_STYLES and not tok.isspace() and tok not in ".,;:?!—\"'“”‘’()":
+            if o_styles[i] not in TITLE_STYLES and not tok.isspace() and tok not in ".,;:?!\u2014\"'“”‘’()":
                 prev_mark = True
                 continue
             if tok in _SUBTITLE_MARKS:
@@ -506,12 +715,12 @@ class _Planner:
         prev_o = self.o_tok[i - 1] if i > 0 else ""
         next_o = self.o_tok[i + 1] if i + 1 < len(self.o_tok) else ""
         # hyphen -> en dash between digits
-        if o in ("-", "‐", "‑") and n == "–" and prev_o.isdigit() and next_o.isdigit():
+        if o in ("-", "\u2010", "\u2011") and n == "\u2013" and prev_o.isdigit() and next_o.isdigit():
             return "en dash in number range"
         # straight -> curly quotes
-        if o == '"' and n in ("“", "”"):
+        if o == '"' and n in ("\u201c", "\u201d"):
             return "curly quotes"
-        if o == "'" and n in ("‘", "’"):
+        if o == "'" and n in ("\u2018", "\u2019"):
             return "curly apostrophe/quote"
         # several spaces -> one
         if o.isspace() and n == " " and set(o) == {" "} and len(o) > 1:
@@ -540,15 +749,15 @@ class _Planner:
             return None
         if tok == '"':
             prev = self.o_tok[i - 1] if i > 0 else ""
-            opening = (not prev) or prev.isspace() or prev in "([{—"
-            return ("“" if opening else "”"), "curly quotes"
+            opening = (not prev) or prev.isspace() or prev in "([{\u2014"
+            return ("\u201c" if opening else "\u201d"), "curly quotes"
         if tok == "'":
             prev = self.o_tok[i - 1] if i > 0 else ""
             nxt = self.o_tok[i + 1] if i + 1 < len(self.o_tok) else ""
             if prev and prev[-1].isalnum():
-                return "’", "curly apostrophe"
+                return "\u2019", "curly apostrophe"
             if (not prev or prev.isspace() or prev in "([{") and nxt[:1].isalnum():
-                return "‘", "curly quote"
+                return "\u2018", "curly quote"
         return None
 
     def plan(self) -> List[Chunk]:
@@ -570,8 +779,23 @@ class _Planner:
                     word_styles.discard(None)
                     if len(word_styles) == 1:
                         st = word_styles.pop()
+                        # only as far as the texts agree (ignoring case): the
+                        # original may carry extra words the proposal dropped
+                        o_txt = _norm_match("".join(self.o_tok[i1:i2]))
+                        n_txt = _norm_match("".join(self.n_tok[j1:j2]))
+                        common = 0
+                        while common < min(len(o_txt), len(n_txt)) and o_txt[common] == n_txt[common]:
+                            common += 1
+                        limit = None
+                        if common >= len(n_txt.rstrip(" .")) and common < len(o_txt):
+                            limit = self.o_pos[i1] + common
                         for k in range(i1, i2):
+                            if limit is not None and self.o_pos[k] + len(self.o_tok[k]) > limit:
+                                break
                             o_styles[k] = st
+        # colour what the diff could not place (case/spacing differences,
+        # publisher dropped or shortened by the proposal, URLs with spaces)
+        self._improve_tags(o_styles)
         # gap fill: unstyled tokens between two tokens of the same style,
         # as long as the gap does not end a sentence (". ")
         self._fill_gaps(o_styles)
@@ -685,6 +909,296 @@ class _Planner:
             return False
         return True
 
+    # ── colouring improvements (styles only, never text) ───────────────────
+    def _span_tokens(self, a: int, b: int) -> Optional[Tuple[int, int]]:
+        """Token range covering raw[a:b] exactly, or None if not aligned."""
+        ta = tb = None
+        for i, p in enumerate(self.o_pos):
+            if p == a:
+                ta = i
+            if p + len(self.o_tok[i]) == b:
+                tb = i
+                break
+        if ta is None or tb is None or tb < ta:
+            return None
+        return ta, tb
+
+    def _is_stop(self, k: int) -> bool:
+        """'.' that ends a sentence (followed by space or end)."""
+        if self.o_tok[k] != ".":
+            return False
+        nxt = self.o_tok[k + 1] if k + 1 < len(self.o_tok) else ""
+        return nxt == "" or nxt.isspace()
+
+    def _improve_tags(self, o_styles):
+        n = len(self.o_tok)
+        if not n:
+            return
+        raw_n = _norm_match(self.raw)
+        # 1) anchor: place each proposal segment where it occurs (case /
+        #    quote / dash insensitive) in the original, if it is unique there
+        merged: List[Tuple[str, Optional[str]]] = []
+        for t, s, _ in self.resolved:
+            if merged and merged[-1][1] == s:
+                merged[-1] = (merged[-1][0] + t, s)
+            else:
+                merged.append((t, s))
+        for text, st in merged:
+            if not st:
+                continue
+            key = text.strip()
+            if st not in ("bib_url", "bib_doi"):
+                key = key.rstrip(".").strip()
+            key_n = _norm_match(key)
+            if len(key_n) < 3:
+                continue
+            a = raw_n.find(key_n)
+            if a < 0 or raw_n.find(key_n, a + 1) >= 0:
+                continue
+            rng = self._span_tokens(a, a + len(key_n))
+            if not rng:
+                continue
+            ta, tb = rng
+            if any(o_styles[k] not in (None, st) for k in range(ta, tb + 1)):
+                continue
+            for k in range(ta, tb + 1):
+                o_styles[k] = st
+        # 1b) author group read from the original text (mixed "Surname, I."
+        #     and "First M. Surname" forms, "…" before the last author)
+        author_org = self._tag_authors(o_styles)
+        # 2) URL / DOI: tag the whole address, also when the source has a
+        #    space inside it ("https://www.site.org/ path/page")
+        u0 = next((k for k in range(n) if o_styles[k] in ("bib_url", "bib_doi")), None)
+        if u0 is None:
+            m = re.search(r"(?:https?://|www\.)\S+", self.raw)
+            if m:
+                rng = self._span_tokens(m.start(), m.start() + len(m.group(0).rstrip(".,;")))
+                if rng and all(o_styles[k] is None for k in range(rng[0], rng[1] + 1)):
+                    st = "bib_doi" if "doi.org/" in m.group(0).lower() else "bib_url"
+                    for k in range(rng[0], rng[1] + 1):
+                        o_styles[k] = st
+                    u0 = rng[0]
+        # a stray "." / "," before the address is not part of it
+        while (u0 is not None and u0 + 1 < n and
+               (self.o_tok[u0].isspace() or (self.o_tok[u0] in ".,;:" and (
+                   self.o_tok[u0 + 1].isspace() or o_styles[u0 + 1] != o_styles[u0])))):
+            o_styles[u0] = None
+            u0 = next((k for k in range(u0 + 1, n) if o_styles[k] in ("bib_url", "bib_doi")), None)
+        if u0 is not None:
+            st = o_styles[u0]
+            k = u0 - 1
+            while k >= 0 and o_styles[k] is None and not self.o_tok[k].isspace():
+                o_styles[k] = st
+                k -= 1
+            k = u0
+            while k < n:
+                t = self.o_tok[k]
+                if o_styles[k] not in (None, st):
+                    break
+                if t.isspace():
+                    # continue only if the next piece looks like part of an address
+                    piece = ""
+                    m2 = k + 1
+                    while m2 < n and not self.o_tok[m2].isspace():
+                        piece += self.o_tok[m2]
+                        m2 += 1
+                    if not (piece and re.search(r"[/_=?%#~]|\w\.\w|\w-\w", piece)
+                            and not piece.startswith(("(", "[")) and o_styles[k + 1] in (None, st)):
+                        break
+                    for q in range(k, m2):
+                        o_styles[q] = st
+                    k = m2
+                    continue
+                if o_styles[k] is None:
+                    rest = "".join(self.o_tok[k:]).strip()
+                    if rest.strip(".,;") == "":
+                        break                       # trailing period stays untagged
+                    o_styles[k] = st
+                k += 1
+        # 3) publisher / site / institution: extend over the rest of the
+        #    name the proposal shortened ("Hachette" -> "Hachette UK")
+        k = 0
+        while k < n:
+            st = o_styles[k]
+            if st not in _SOURCE_STYLES:
+                k += 1
+                continue
+            j = k
+            while j + 1 < n and o_styles[j + 1] == st:
+                j += 1
+            # "The National Academies Press" when only "National ..." is tagged
+            if (k >= 2 and self.o_tok[k - 1].isspace() and self.o_tok[k - 2] in ("The", "the")
+                    and o_styles[k - 1] is None and o_styles[k - 2] is None):
+                o_styles[k - 2] = o_styles[k - 1] = st
+            m = j + 1
+            words, ok = 0, False
+            while m < n and o_styles[m] is None:
+                t = self.o_tok[m]
+                if self._is_stop(m) or t in ",;:([" or re.match(r"https?|www", t):
+                    ok = True
+                    break
+                if t[0].isalnum():
+                    words += 1
+                    if words > 5 or t.isdigit():
+                        break
+                m += 1
+            else:
+                ok = True                        # reached a styled token / the end
+            if ok and words and m > j + 1:
+                for q in range(j + 1, m):
+                    o_styles[q] = st
+            k = m if m > k else k + 1
+        t_idx = [k for k in range(n) if o_styles[k] in TITLE_STYLES]
+        org_key = _org_key(author_org) if author_org else ""
+        # 4a) organization author repeated after the title -> publisher
+        if org_key and t_idx and self.ref_type not in _JOURNAL_LIKE:
+            k = t_idx[-1] + 1
+            while k < n:
+                st = o_styles[k]
+                if st in _SOURCE_STYLES:
+                    j = k
+                    while j + 1 < n and o_styles[j + 1] == st:
+                        j += 1
+                    if _org_key("".join(self.o_tok[k:j + 1])) == org_key:
+                        for q in range(k, j + 1):
+                            o_styles[q] = "bib_publisher"
+                    k = j + 1
+                else:
+                    k += 1
+        # 4) tagging-only types: the source part the proposal dropped
+        #    (often a publisher that repeats the author) gets its style
+        if self.ref_type in _JOURNAL_LIKE or any(s in _SOURCE_STYLES for s in o_styles):
+            return
+        if not t_idx:
+            return
+        end = next((k for k in range(t_idx[-1] + 1, n) if o_styles[k] in ("bib_url", "bib_doi")), n)
+        style = _FALLBACK_SOURCE.get(self.ref_type, "bib_publisher")
+        if not style:
+            return
+        k = t_idx[-1] + 1
+        while k < end:
+            # one sentence piece: k .. stop
+            q = k
+            while q < end and not self._is_stop(q):
+                q += 1
+            toks = list(range(k, q))
+            while toks and not self.o_tok[toks[0]][0].isalnum() and self.o_tok[toks[0]] not in "([":
+                toks.pop(0)
+            while toks and not self.o_tok[toks[-1]][0].isalnum() and self.o_tok[toks[-1]] not in ")]":
+                toks.pop()
+            # "(p. 2) Association of ..." -> drop the leftover of a bracket
+            closers = [x for x, i in enumerate(toks) if self.o_tok[i] in ")]"]
+            if closers and not any(self.o_tok[i] in "([" for i in toks[:closers[-1]]):
+                toks = toks[closers[-1] + 1:]
+                while toks and not self.o_tok[toks[0]][0].isalnum():
+                    toks.pop(0)
+            text = "".join(self.o_tok[i] for i in toks)
+            piece_style = "bib_publisher" if org_key and _org_key(text) == org_key else style
+            if (toks and all(o_styles[i] is None for i in toks)
+                    and re.search(r"[A-Za-z]", text)
+                    and not re.match(r"(?i)(retrieved|available|accessed|in\b|original|published|reprinted|cited|\(|\[)", text)
+                    and not re.search(r"\b(1[5-9]|20)\d{2}\b|https?://|www\.", text)
+                    and len(text.split()) <= 12):
+                for i in toks:
+                    o_styles[i] = piece_style
+                return
+            k = q + 1
+
+    def _tag_authors(self, o_styles) -> str:
+        """Tag surnames / given names of the author group straight from the
+        original text. Only when every name in the group is recognised;
+        otherwise the proposal's tags stay. Returns the organization name
+        when the author is an organization, else ''."""
+        m = re.search(r"\(\s*(?:\d{4}|n\.\s?d\.)", self.raw)
+        if not m or m.start() > 1200:
+            return ""
+        region = self.raw[:m.start()]
+        pieces: List[Tuple[int, int]] = []
+        last = 0
+        for sep in re.finditer(r"\s*(?:,|&|\.\.\.|…|\band\b)\s*", region):
+            if sep.start() > last:
+                pieces.append((last, sep.start()))
+            last = sep.end()
+        if last < len(region):
+            pieces.append((last, len(region)))
+        spans = []
+        for a, b in pieces:
+            t = region[a:b]
+            a += len(t) - len(t.lstrip())
+            t = t.strip()
+            b = a + len(t)
+            if t:
+                spans.append((a, b, t))
+        if not spans:
+            return ""
+        out: List[Tuple[int, int, str]] = []
+        i = 0
+        ok = True
+        if len(spans) > 1:   # final "Sylvia." -> "Sylvia" (initials keep their period)
+            a, b, t = spans[-1]
+            if not _initials(t) and t.endswith("."):
+                t = t.rstrip(". ")
+                spans[-1] = (a, a + len(t), t)
+        while i < len(spans):
+            a, b, t = spans[i]
+            if re.fullmatch(r"et\s+al\.?", t):
+                i += 1
+                continue
+            if _surnameish(t) and i + 1 < len(spans) and _initials(spans[i + 1][2]):
+                a2, b2, t2 = spans[i + 1]
+                out += [(a, b, "bib_surname"), (a2, b2, "bib_fname")]
+                i += 2
+                continue
+            d = _direct_name(t)
+            if d is not None:
+                out += [(a, a + d[0], "bib_fname"), (a + d[1], b, "bib_surname")]
+                i += 1
+                continue
+            ok = False
+            break
+        if not ok:
+            if len(spans) == 1:                     # organization author
+                a, b, t = spans[0]
+                t2 = t.rstrip(". ")
+                rng = self._span_tokens(a, a + len(t2))
+                if rng and all(o_styles[k] in (None, "bib_organization", "bib_surname")
+                               for k in range(rng[0], rng[1] + 1)):
+                    # several words, no initials anywhere -> organization
+                    # ("Gates Foundation", "Health Canada" tagged as a surname)
+                    if len(t2.split()) >= 2 or all(o_styles[k] is None for k in range(rng[0], rng[1] + 1)):
+                        for k in range(rng[0], rng[1] + 1):
+                            o_styles[k] = "bib_organization"
+                return t2
+            return ""
+        plan = []
+        for a, b, st in out:
+            t = self.raw[a:b]
+            if st == "bib_fname":
+                t = t.rstrip()
+            else:
+                t = t.rstrip(". ") if not re.search(r"\b(?:Jr|Sr)\.$", t) else t
+            rng = self._span_tokens(a, a + len(t))
+            if not rng:
+                return ""
+            plan.append((rng, st))
+        lo = plan[0][0][0]
+        hi = plan[-1][0][1]
+        # punctuation after the last name up to "(year" keeps no name colour
+        k = hi + 1
+        while k < len(self.o_tok) and self.o_pos[k] < m.start():
+            if o_styles[k] in _NAME_STYLES and not self.o_tok[k][0].isalnum():
+                o_styles[k] = None
+            k += 1
+        if any(o_styles[k] not in (None, "bib_surname", "bib_fname", "bib_organization")
+               for k in range(lo, hi + 1)):
+            return ""
+        for k in range(lo, hi + 1):
+            o_styles[k] = None
+        for (ta, tb), st in plan:
+            for k in range(ta, tb + 1):
+                o_styles[k] = st
+        return ""
+
     def _fill_gaps(self, o_styles):
         n = len(o_styles)
         i = 0
@@ -696,7 +1210,8 @@ class _Planner:
                 left = o_styles[i - 1] if i > 0 else None
                 right = o_styles[j] if j < n else None
                 gap = "".join(self.o_tok[i:j])
-                if left and left == right and not re.search(r"[.?!]\s", gap) and len(gap) < 120:
+                name_sep = left in _NAME_STYLES and re.search(r"[,&]|\band\b", gap)
+                if left and left == right and not name_sep and not re.search(r"[.?!]\s", gap) and len(gap) < 120:
                     for k in range(i, j):
                         o_styles[k] = left
                 i = j
@@ -741,14 +1256,19 @@ def plan_value_add(raw_text: str, segments, meta: Dict, ref_type: str,
         tier, reason = "B", "Step 4 colour only (no text edits)"
     else:
         tier, reason = classify_tier(raw_text, meta or {}, ref_type, ai_ok=ai_ok)
+    _kind_ok = {"journal": "journal", "book": "book", "edited_book": "book", "book_chapter": "chapter"}
     use_db = bool(db_match and db_match.get("verified") and tier == "A"
-                  and (ref_type or "").lower() == "journal")
+                  and _kind_ok.get((ref_type or "").lower()) == db_match.get("kind"))
     planner = _Planner(raw_text, segments or [], tier, vocab,
-                       None if (use_db or tier != "A") else verified_doi)
+                       None if (use_db or tier != "A") else verified_doi, ref_type=ref_type)
     chunks = planner.plan()
     accepted = list(planner.accepted)
     if use_db:
         edits = _forced_db_edits(raw_text, db_match)
+        # safety: nothing may be inserted inside an address (only a DOI fix)
+        addr = [(a.start(), a.end()) for a in re.finditer(r"(?:https?://|www\.|doi:\s*|\b10\.\d{4,9}/)\S+", raw_text, re.I)]
+        edits = [e for e in edits if e[4].startswith("DOI corrected")
+                 or not any(a < e[0] < b or (e[0] == e[1] and a < e[0] < b) for a, b in addr)]
         if edits:
             chunks = _merge(_apply_forced(chunks, edits))
             accepted += [e[4] for e in edits]

@@ -2782,9 +2782,11 @@ def _apply_value_add(doc, para, raw_text: str, segs, metadata: Dict, ref_type: s
                    else "the reference already has a URL")
         comments.append(f"DOI found in {db_src} (exact match) but not added — {why_not}: "
                         f"https://doi.org/{db_match['doi']}")
-    elif candidate and not doi_added:
+    elif (candidate or (db_match.get('doi') and not db_match.get('verified')
+                        and db_match.get('score', 0) >= 0.6)) and not doi_added and not has_src_doi:
+        cand = candidate or db_match.get('doi')
         comments.append(f"Possible DOI from {db_src} — not added because the record does not match "
-                        f"exactly ({db_match.get('reason') or 'details differ'}): https://doi.org/{candidate}")
+                        f"well enough ({db_match.get('reason') or 'details differ'}): https://doi.org/{cand}")
     if not done:
         comments.append(f"Not tagged automatically ({why}).")
     if comments:
@@ -3011,15 +3013,23 @@ def process_conversion(
         try:
             temp_cr, source_db, score = find_best_metadata_for_reference(raw_text, detected_source.value)
             if value_add:
-                from ref_value_add import verify_db_match, check_db_doi
-                task['db_match'] = verify_db_match(raw_text, temp_cr)
+                from ref_value_add import verify_db_match, check_db_doi, second_chance_lookup
+                _meta = (result or {}).get("metadata") or {}
+                _rt = (_meta.get("bib_reftype") or "").lower()
+                _kind = {"journal": "journal", "book": "book", "edited_book": "book",
+                         "book_chapter": "chapter"}.get(_rt) or (
+                         "journal" if (temp_cr or {}).get("type") == "journal-article" else None)
                 task['db_source'] = source_db
-                if not task['db_match']['verified'] and not color_only:
-                    from ref_value_add import second_chance_lookup
-                    _rec, _m = second_chance_lookup(raw_text)
-                    if _rec is not None:
-                        task['db_match'], task['db_source'] = _m, 'crossref'
+                task['db_match'] = (verify_db_match(raw_text, temp_cr, _meta, _kind) if _kind
+                                    else {"verified": False, "doi": None, "reason": "not a journal/book"})
                 task['doi_verified'], task['doi_candidate'] = check_db_doi(raw_text, temp_cr)
+                if _kind and not task['db_match']['verified'] and not color_only:
+                    _rec, _m = second_chance_lookup(raw_text, _meta, _kind)
+                    if _rec is not None:
+                        task['db_match'] = _m
+                        task['db_source'] = 'pubmed' if not _rec.get('type') or 'PMID' in str(_rec) else 'crossref'
+                    elif _m.get('score', 0) > task['db_match'].get('score', 0):
+                        task['db_match'] = _m
             if temp_cr:
                 is_journal = (
                     'pubmed' in source_db.lower()
